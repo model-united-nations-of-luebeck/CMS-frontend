@@ -23,6 +23,60 @@ const gitHash = import.meta.env.VITE_GIT_HASH;
 const loginDialog = ref(true);
 let refreshTimer;
 
+const clearTokenRefreshTimer = () => {
+  if (refreshTimer) {
+    clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+  }
+};
+
+const clearManagementAuthorization = () => {
+  delete http.defaults.headers.common["Authorization"];
+};
+
+const handleSilentRefreshFailure = (error) => {
+  console.error("Silent token acquisition error:", error);
+  clearTokenRefreshTimer();
+  clearManagementAuthorization();
+
+  // Keep the Microsoft SSO session intact and show the login dialog again.
+  // The next login attempt can therefore still complete without prompting.
+  state.isAuthenticated = false;
+  state.user = null;
+};
+
+const refreshManagementToken = async (forceRefresh = false) => {
+  try {
+    const account = msalInstance.getAllAccounts()[0];
+    if (!account) {
+      throw new Error("No Microsoft account found for silent token acquisition.");
+    }
+
+    const response = await msalInstance.acquireTokenSilent({
+      scopes: ["User.Read"],
+      account,
+      forceRefresh,
+    });
+
+    if (!response.idToken || !response.idTokenClaims?.exp) {
+      throw new Error("Silent token acquisition returned no usable ID token.");
+    }
+
+    state.user = {
+      ...account,
+      idToken: response.idToken,
+      idTokenClaims: response.idTokenClaims,
+    };
+    http.defaults.headers.common["Authorization"] = `Bearer ${response.idToken}`;
+
+    const refreshIn = Math.max(0, response.idTokenClaims.exp * 1000 - Date.now() - 60000);
+    clearTokenRefreshTimer();
+    refreshTimer = setTimeout(() => refreshManagementToken(true), refreshIn);
+  } catch (error) {
+    handleSilentRefreshFailure(error);
+  }
+};
+
 const handleLogin = async () => {
   await login();
 };
@@ -41,9 +95,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-  if (refreshTimer) {
-    clearTimeout(refreshTimer);
-  }
+  clearTokenRefreshTimer();
 });
 
 watch(
@@ -52,35 +104,13 @@ watch(
     loginDialog.value = !isAuthenticated;
     emit("show-logout", isAuthenticated);
 
-    if (isAuthenticated && state.user.idToken) {
-      // get token here and set it in the axios instance
-      http.defaults.headers.common["Authorization"] = `Bearer ${state.user.idToken}`;
+    if (!isAuthenticated) {
+      clearTokenRefreshTimer();
+      clearManagementAuthorization();
+      return;
     }
 
-    const now = new Date();
-    const refreshIn = state.user.idTokenClaims.exp * 1000 - now.getTime() - 60000; // Refresh 1 minute before expiration
-
-    if (refreshTimer) {
-      clearTimeout(refreshTimer);
-    }
-    refreshTimer = setTimeout(
-      async () => {
-        try {
-          const account = msalInstance.getAllAccounts()[0];
-          const response = await msalInstance.acquireTokenSilent({
-            scopes: ["User.Read"],
-            account,
-          });
-
-          state.user.idToken = response.idToken;
-          state.user.idTokenClaims = response.idTokenClaims;
-          http.defaults.headers.common["Authorization"] = `Bearer ${response.idToken}`;
-        } catch (error) {
-          logout();
-        }
-      },
-      Math.max(0, refreshIn),
-    );
+    await refreshManagementToken();
   },
 );
 
